@@ -11,13 +11,14 @@ fn print_usage() {
     eprintln!(
         "Usage:
   fuseman68k --list-partitions <image.hda>
-  fuseman68k [-r|--read-only] [-p|--partition <N>] <image.hda> <mountpoint>
+  fuseman68k [-r|--read-only] [-i|--case-insensitive] [-p|--partition <N>] <image.hda> <mountpoint>
 
 Options:
-  -r, --read-only       Mount read-only
-  -p, --partition <N>   Partition index to mount (default: 0)
-  --list-partitions     List partitions in the image and exit
-  -h, --help            Show this help"
+  -r, --read-only         Mount read-only
+  -i, --case-insensitive  Case-insensitive filename lookup (standard Human68k without TwentyOne +T)
+  -p, --partition <N>     Partition index to mount (default: 0)
+  --list-partitions       List partitions in the image and exit
+  -h, --help              Show this help"
     );
 }
 
@@ -29,6 +30,7 @@ fn main() -> ExitCode {
     }
 
     let mut read_only = false;
+    let mut case_sensitive = true;
     let mut partition: usize = 0;
     let mut list_only = false;
     let mut positional: Vec<String> = Vec::new();
@@ -38,6 +40,10 @@ fn main() -> ExitCode {
         match args[i].as_str() {
             "-r" | "--read-only" => {
                 read_only = true;
+                i += 1;
+            }
+            "-i" | "--case-insensitive" => {
+                case_sensitive = false;
                 i += 1;
             }
             "--list-partitions" => {
@@ -105,7 +111,7 @@ fn main() -> ExitCode {
     let img_path = PathBuf::from(&positional[0]);
     let mountpoint = PathBuf::from(&positional[1]);
 
-    let vol = match X68Volume::open(&img_path, partition, read_only) {
+    let vol = match X68Volume::open_with_options(&img_path, partition, read_only, case_sensitive) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("error opening {}: {e}", img_path.display());
@@ -209,13 +215,41 @@ mod tests {
             assert_eq!(sub_data, b"Hello X68000!");
         }
 
-        // Cleanup unlink / rmdir test
+            // Cleanup unlink / rmdir test
         {
             let mut vol = X68Volume::open(&tmp, 0, false).expect("open rw2");
             let dir = vol.find_entry(0, "TESTDIR").unwrap().unwrap();
             vol.unlink(dir.start_cluster, "hello_longname.txt").expect("unlink sub");
             vol.rmdir(0, "TESTDIR").expect("rmdir");
             vol.unlink(0, "RINGOTO.X").expect("unlink");
+        }
+
+        // TwentyOne +P +S +T compatibility & validation tests
+        {
+            let mut vol = X68Volume::open_with_options(&tmp, 0, false, true).expect("open cs");
+            // +T: case-sensitive coexistence
+            let mut m1 = vol.create_file(0, "Makefile", ATTR_ARCHIVE).expect("Makefile");
+            vol.write_file(0, &mut m1, 0, b"UPPER").unwrap();
+            let mut m2 = vol.create_file(0, "makefile", ATTR_ARCHIVE).expect("makefile");
+            vol.write_file(0, &mut m2, 0, b"lower").unwrap();
+            // +P: multiple periods
+            let mut p1 = vol.create_file(0, "foo.bar.txt", ATTR_ARCHIVE).expect("multi-dot");
+            vol.write_file(0, &mut p1, 0, b"dots").unwrap();
+            // +S: embedded spaces
+            let mut s1 = vol.create_file(0, "my file.txt", ATTR_ARCHIVE).expect("space");
+            vol.write_file(0, &mut s1, 0, b"space").unwrap();
+            // Invalid characters -> EINVAL
+            let err = vol.create_file(0, "bad:name.txt", ATTR_ARCHIVE).unwrap_err();
+            assert_eq!(err.raw_os_error(), Some(libc::EINVAL));
+            // Exceeding 18.3 -> ENAMETOOLONG
+            let err2 = vol.create_file(0, "1234567890123456789.txt", ATTR_ARCHIVE).unwrap_err();
+            assert_eq!(err2.raw_os_error(), Some(libc::ENAMETOOLONG));
+
+            // Verify case-sensitive readback
+            let e1 = vol.find_entry(0, "Makefile").unwrap().unwrap();
+            let e2 = vol.find_entry(0, "makefile").unwrap().unwrap();
+            assert_eq!(vol.read_file(e1.start_cluster, e1.size, 0, 16).unwrap(), b"UPPER");
+            assert_eq!(vol.read_file(e2.start_cluster, e2.size, 0, 16).unwrap(), b"lower");
         }
 
         let _ = std::fs::remove_file(&tmp);

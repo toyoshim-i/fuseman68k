@@ -151,6 +151,7 @@ pub fn list_partitions<P: AsRef<Path>>(path: P) -> io::Result<Vec<PartitionInfo>
 pub struct X68Volume {
     file: File,
     pub read_only: bool,
+    pub case_sensitive: bool,
     pub partition: PartitionInfo,
     pub bpb: Bpb,
     fat: Vec<u8>,
@@ -161,6 +162,15 @@ impl X68Volume {
         path: P,
         partition_index: usize,
         read_only: bool,
+    ) -> io::Result<Self> {
+        Self::open_with_options(path, partition_index, read_only, true)
+    }
+
+    pub fn open_with_options<P: AsRef<Path>>(
+        path: P,
+        partition_index: usize,
+        read_only: bool,
+        case_sensitive: bool,
     ) -> io::Result<Self> {
         let parts = list_partitions(&path)?;
         let partition = parts
@@ -187,6 +197,7 @@ impl X68Volume {
         Ok(Self {
             file,
             read_only,
+            case_sensitive,
             partition,
             bpb,
             fat,
@@ -484,9 +495,12 @@ impl X68Volume {
 
     pub fn find_entry(&mut self, dir_cluster: u16, name: &str) -> io::Result<Option<DirEntry>> {
         let entries = self.read_dir(dir_cluster)?;
-        // Exact match first, then case-insensitive ASCII fallback
+        // Exact match first (TwentyOne +T case-sensitive mode)
         if let Some(e) = entries.iter().find(|e| e.name == name) {
             return Ok(Some(e.clone()));
+        }
+        if self.case_sensitive {
+            return Ok(None);
         }
         let lower = name.to_ascii_lowercase();
         Ok(entries.into_iter().find(|e| e.name.to_ascii_lowercase() == lower))
@@ -876,7 +890,21 @@ pub fn decode_human68k_name(raw32: &[u8]) -> String {
     }
 }
 
+pub fn validate_human68k_name(name: &str) -> io::Result<()> {
+    if name.is_empty() || name == "." || name == ".." {
+        return Err(io::Error::from_raw_os_error(libc::EINVAL));
+    }
+    for ch in name.chars() {
+        if (ch as u32) < 0x20 || matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+        {
+            return Err(io::Error::from_raw_os_error(libc::EINVAL));
+        }
+    }
+    Ok(())
+}
+
 pub fn encode_dir_entry(entry: &DirEntry) -> io::Result<[u8; 32]> {
+    validate_human68k_name(&entry.name)?;
     let mut raw = [0u8; 32];
     let (stem_str, ext_str) = split_human68k_name(&entry.name);
     let (stem_sjis, _, _) = SHIFT_JIS.encode(stem_str);
