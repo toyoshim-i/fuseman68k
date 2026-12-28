@@ -1,0 +1,10 @@
+[package]
+name = "fuseman68k"
+version = "0.1.0"
+edition = "2021"
+description = "FUSE filesystem for Sharp X68000 Human68k SCSI/SASI disk images (.hda/.hdf)"
+
+[dependencies]
+fuser = { version = "0.15", default-features = false }
+encoding_rs = "0.8"
+libc = "0.2"
