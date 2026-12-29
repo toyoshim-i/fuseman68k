@@ -200,7 +200,7 @@ impl Filesystem for FuseManFs {
         _gid: Option<u32>,
         size: Option<u64>,
         _atime: Option<TimeOrNow>,
-        _mtime: Option<TimeOrNow>,
+        mtime: Option<TimeOrNow>,
         _ctime: Option<std::time::SystemTime>,
         _fh: Option<u64>,
         _crtime: Option<std::time::SystemTime>,
@@ -226,6 +226,16 @@ impl Filesystem for FuseManFs {
                 return;
             }
             if let Err(e) = self.vol.truncate_file(parent_cl, &mut entry, new_size) {
+                reply.error(io_to_errno(e));
+                return;
+            }
+        }
+        if let Some(mt) = mtime {
+            let st = match mt {
+                TimeOrNow::SpecificTime(t) => t,
+                TimeOrNow::Now => std::time::SystemTime::now(),
+            };
+            if let Err(e) = self.vol.update_mtime(parent_cl, &mut entry, st) {
                 reply.error(io_to_errno(e));
                 return;
             }

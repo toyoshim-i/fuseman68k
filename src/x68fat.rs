@@ -660,6 +660,23 @@ impl X68Volume {
         Ok(())
     }
 
+    pub fn update_mtime(
+        &mut self,
+        dir_cluster: u16,
+        entry: &mut DirEntry,
+        mtime: SystemTime,
+    ) -> io::Result<()> {
+        if self.read_only {
+            return Err(io::Error::from_raw_os_error(libc::EROFS));
+        }
+        let (date, time) = system_time_to_dos_datetime(mtime);
+        entry.date = date;
+        entry.time = time;
+        let raw32 = encode_dir_entry(entry)?;
+        self.write_dir_slot(dir_cluster, entry.slot_index, &raw32)?;
+        Ok(())
+    }
+
     fn alloc_dir_slot(&mut self, dir_cluster: u16) -> io::Result<usize> {
         let raw = self.read_dir_raw(dir_cluster)?;
         let total_slots = raw.len() / 32;
@@ -962,25 +979,54 @@ fn split_human68k_name(name: &str) -> (&str, &str) {
 }
 
 pub fn dos_datetime_to_system_time(date: u16, time: u16) -> SystemTime {
-    let year = ((date >> 9) & 0x7F) as i64 + 1980;
-    let month = ((date >> 5) & 0x0F).clamp(1, 12) as i64;
-    let day = (date & 0x1F).clamp(1, 31) as i64;
-    let hour = ((time >> 11) & 0x1F).min(23) as i64;
-    let min = ((time >> 5) & 0x3F).min(59) as i64;
-    let sec = ((time & 0x1F) * 2).min(59) as i64;
+    let year = ((date >> 9) & 0x7F) as i32 + 1980;
+    let month = ((date >> 5) & 0x0F).clamp(1, 12) as i32;
+    let day = (date & 0x1F).clamp(1, 31) as i32;
+    let hour = ((time >> 11) & 0x1F).min(23) as i32;
+    let min = ((time >> 5) & 0x3F).min(59) as i32;
+    let sec = ((time & 0x1F) * 2).min(59) as i32;
 
-    let days = days_from_civil(year, month, day) - days_from_civil(1970, 1, 1);
-    let secs = (days * 86400 + hour * 3600 + min * 60 + sec).max(0) as u64;
+    // Human68k / DOS FAT stores wall-clock local time (X68000 RTC).
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    tm.tm_year = year - 1900;
+    tm.tm_mon = month - 1;
+    tm.tm_mday = day;
+    tm.tm_hour = hour;
+    tm.tm_min = min;
+    tm.tm_sec = sec;
+    tm.tm_isdst = -1;
+    let epoch = unsafe { libc::mktime(&mut tm) };
+    if epoch >= 0 {
+        return UNIX_EPOCH + Duration::from_secs(epoch as u64);
+    }
+
+    let days = days_from_civil(year as i64, month as i64, day as i64) - days_from_civil(1970, 1, 1);
+    let secs = (days * 86400 + hour as i64 * 3600 + min as i64 * 60 + sec as i64).max(0) as u64;
     UNIX_EPOCH + Duration::from_secs(secs)
 }
 
-pub fn now_dos_datetime() -> (u16, u16) {
-    let secs = SystemTime::now()
+pub fn system_time_to_dos_datetime(st: SystemTime) -> (u16, u16) {
+    let secs = st
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
-        .as_secs() as i64;
-    let days = secs.div_euclid(86400);
-    let rem = secs.rem_euclid(86400);
+        .as_secs() as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let ok = unsafe { !libc::localtime_r(&secs, &mut tm).is_null() };
+    if ok {
+        let year = (tm.tm_year + 1900).clamp(1980, 2107) as u16;
+        let month = (tm.tm_mon + 1).clamp(1, 12) as u16;
+        let day = tm.tm_mday.clamp(1, 31) as u16;
+        let hour = tm.tm_hour.clamp(0, 23) as u16;
+        let min = tm.tm_min.clamp(0, 59) as u16;
+        let sec = (tm.tm_sec.clamp(0, 59) / 2) as u16;
+        let date = ((year - 1980) << 9) | (month << 5) | day;
+        let time = (hour << 11) | (min << 5) | sec;
+        return (date, time);
+    }
+
+    let s = secs as i64;
+    let days = s.div_euclid(86400);
+    let rem = s.rem_euclid(86400);
     let (year, month, day) = civil_from_days(days + days_from_civil(1970, 1, 1));
     let hour = (rem / 3600) as u16;
     let min = ((rem % 3600) / 60) as u16;
@@ -989,6 +1035,10 @@ pub fn now_dos_datetime() -> (u16, u16) {
     let date = (y << 9) | ((month as u16) << 5) | (day as u16);
     let time = (hour << 11) | (min << 5) | sec;
     (date, time)
+}
+
+pub fn now_dos_datetime() -> (u16, u16) {
+    system_time_to_dos_datetime(SystemTime::now())
 }
 
 fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
