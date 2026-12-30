@@ -188,7 +188,7 @@ impl X68Volume {
             .write(!read_only)
             .open(&path)?;
 
-        let bpb = Self::read_bpb(&mut file, partition.start_offset)?;
+        let bpb = Self::read_bpb(&mut file, partition.start_offset, partition.size_bytes)?;
         let fat_len = (bpb.sectors_per_fat * bpb.bytes_per_sector) as usize;
         let mut fat = vec![0u8; fat_len];
         file.seek(SeekFrom::Start(bpb.fat_offset))?;
@@ -204,46 +204,46 @@ impl X68Volume {
         })
     }
 
-    fn read_bpb(file: &mut File, part_off: u64) -> io::Result<Bpb> {
-        file.seek(SeekFrom::Start(part_off))?;
-        let mut sec = [0u8; 64];
-        file.read_exact(&mut sec)?;
-
-        let oem = String::from_utf8_lossy(&sec[0x02..0x12])
-            .trim_end_matches(|c| c == '\0' || c == ' ')
-            .to_string();
-        let bytes_per_sector = u16::from_be_bytes([sec[0x12], sec[0x13]]) as u32;
-        let sectors_per_cluster = sec[0x14] as u32;
-        let num_fats = sec[0x15] as u32;
-        let reserved_sectors = u16::from_be_bytes([sec[0x16], sec[0x17]]) as u32;
-        let root_entries = u16::from_be_bytes([sec[0x18], sec[0x19]]) as u32;
-        let tot16 = u16::from_be_bytes([sec[0x1A], sec[0x1B]]) as u32;
-        let media = sec[0x1C];
-        let sectors_per_fat = sec[0x1D] as u32;
-        let tot32 = u32::from_be_bytes([sec[0x1E], sec[0x1F], sec[0x20], sec[0x21]]);
-
+    fn build_bpb(
+        part_off: u64,
+        oem: String,
+        bytes_per_sector: u32,
+        sectors_per_cluster: u32,
+        num_fats: u32,
+        reserved_sectors: u32,
+        root_entries: u32,
+        total_sectors: u32,
+        media: u8,
+        sectors_per_fat: u32,
+    ) -> Option<Bpb> {
         if !matches!(bytes_per_sector, 256 | 512 | 1024 | 2048)
             || sectors_per_cluster == 0
+            || !sectors_per_cluster.is_power_of_two()
             || num_fats == 0
+            || num_fats > 4
+            || reserved_sectors == 0
+            || root_entries == 0
             || sectors_per_fat == 0
+            || total_sectors == 0
         {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "invalid Human68k BPB at 0x{part_off:x}: bps={bytes_per_sector}, spc={sectors_per_cluster}, fats={num_fats}, spf={sectors_per_fat}"
-                ),
-            ));
+            return None;
         }
 
-        let total_sectors = if tot16 != 0 { tot16 } else { tot32 };
         let fat_offset = part_off + (reserved_sectors as u64 * bytes_per_sector as u64);
-        let root_offset = fat_offset + (num_fats as u64 * sectors_per_fat as u64 * bytes_per_sector as u64);
+        let root_offset =
+            fat_offset + (num_fats as u64 * sectors_per_fat as u64 * bytes_per_sector as u64);
         let root_bytes = root_entries * 32;
         let root_sectors = (root_bytes + bytes_per_sector - 1) / bytes_per_sector;
         let data_offset = root_offset + (root_sectors as u64 * bytes_per_sector as u64);
         let data_start_sec = reserved_sectors + num_fats * sectors_per_fat + root_sectors;
-        let data_sectors = total_sectors.saturating_sub(data_start_sec);
+        if total_sectors <= data_start_sec {
+            return None;
+        }
+        let data_sectors = total_sectors - data_start_sec;
         let total_clusters = data_sectors / sectors_per_cluster;
+        if total_clusters == 0 {
+            return None;
+        }
 
         // Determine FAT12 vs FAT16 by cluster count and FAT table capacity
         let fat_bytes = sectors_per_fat * bytes_per_sector;
@@ -255,7 +255,7 @@ impl X68Volume {
             FatKind::Fat16
         };
 
-        Ok(Bpb {
+        Some(Bpb {
             oem,
             bytes_per_sector,
             sectors_per_cluster,
@@ -272,6 +272,103 @@ impl X68Volume {
             data_offset,
             total_clusters,
         })
+    }
+
+    fn read_bpb(file: &mut File, part_off: u64, part_size: u64) -> io::Result<Bpb> {
+        file.seek(SeekFrom::Start(part_off))?;
+        let mut sec = [0u8; 64];
+        file.read_exact(&mut sec)?;
+
+        // 1. Human68k HD BPB (big-endian at offset 0x12)
+        let be_oem = String::from_utf8_lossy(&sec[0x02..0x12])
+            .trim_end_matches(|c| c == '\0' || c == ' ')
+            .to_string();
+        let be_bps = u16::from_be_bytes([sec[0x12], sec[0x13]]) as u32;
+        let be_spc = sec[0x14] as u32;
+        let be_num_fats = sec[0x15] as u32;
+        let be_reserved = u16::from_be_bytes([sec[0x16], sec[0x17]]) as u32;
+        let be_root_entries = u16::from_be_bytes([sec[0x18], sec[0x19]]) as u32;
+        let be_tot16 = u16::from_be_bytes([sec[0x1A], sec[0x1B]]) as u32;
+        let be_media = sec[0x1C];
+        let be_spf = sec[0x1D] as u32;
+        let be_tot32 = u32::from_be_bytes([sec[0x1E], sec[0x1F], sec[0x20], sec[0x21]]);
+        let be_total_sectors = if be_tot16 != 0 { be_tot16 } else { be_tot32 };
+
+        if let Some(bpb) = Self::build_bpb(
+            part_off,
+            be_oem,
+            be_bps,
+            be_spc,
+            be_num_fats,
+            be_reserved,
+            be_root_entries,
+            be_total_sectors,
+            be_media,
+            be_spf,
+        ) {
+            return Ok(bpb);
+        }
+
+        // 2. DOS-compatible BPB (little-endian at offset 0x0B, used by X68000 .XDF / .2hd floppies)
+        let le_oem = String::from_utf8_lossy(&sec[0x03..0x0B])
+            .trim_end_matches(|c| c == '\0' || c == ' ')
+            .to_string();
+        let le_bps = u16::from_le_bytes([sec[0x0B], sec[0x0C]]) as u32;
+        let le_spc = sec[0x0D] as u32;
+        let le_reserved = u16::from_le_bytes([sec[0x0E], sec[0x0F]]) as u32;
+        let le_num_fats = sec[0x10] as u32;
+        let le_root_entries = u16::from_le_bytes([sec[0x11], sec[0x12]]) as u32;
+        let le_tot16 = u16::from_le_bytes([sec[0x13], sec[0x14]]) as u32;
+        let le_media = sec[0x15];
+        let le_spf = u16::from_le_bytes([sec[0x16], sec[0x17]]) as u32;
+        let le_tot32 = u32::from_le_bytes([sec[0x20], sec[0x21], sec[0x22], sec[0x23]]);
+        let le_total_sectors = if le_tot16 != 0 { le_tot16 } else { le_tot32 };
+
+        if let Some(bpb) = Self::build_bpb(
+            part_off,
+            le_oem,
+            le_bps,
+            le_spc,
+            le_num_fats,
+            le_reserved,
+            le_root_entries,
+            le_total_sectors,
+            le_media,
+            le_spf,
+        ) {
+            return Ok(bpb);
+        }
+
+        // 3. Fallback for headerless/non-standard 2HD .xdf floppy images (1,261,568 bytes)
+        const XDF_2HD_SIZE: u64 = 77 * 2 * 8 * 1024;
+        if part_off == 0 && part_size == XDF_2HD_SIZE {
+            let mut fat_sig = [0u8; 3];
+            if file.seek(SeekFrom::Start(1024)).is_ok() && file.read_exact(&mut fat_sig).is_ok() {
+                if fat_sig == [0xFE, 0xFF, 0xFF] {
+                    if let Some(bpb) = Self::build_bpb(
+                        0,
+                        "X68-2HD".to_string(),
+                        1024,
+                        1,
+                        2,
+                        1,
+                        192,
+                        1232,
+                        0xFE,
+                        2,
+                    ) {
+                        return Ok(bpb);
+                    }
+                }
+            }
+        }
+
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "invalid Human68k/DOS BPB at 0x{part_off:x}: be(bps={be_bps}, spc={be_spc}, fats={be_num_fats}, spf={be_spf}), le(bps={le_bps}, spc={le_spc}, fats={le_num_fats}, spf={le_spf})"
+            ),
+        ))
     }
 
     fn max_cluster(&self) -> u16 {

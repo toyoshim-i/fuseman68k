@@ -10,8 +10,8 @@ use std::process::ExitCode;
 fn print_usage() {
     eprintln!(
         "Usage:
-  fuseman68k --list-partitions <image.hda>
-  fuseman68k [-r|--read-only] [-i|--case-insensitive] [-p|--partition <N>] <image.hda> <mountpoint>
+  fuseman68k --list-partitions <image.hda|.xdf>
+  fuseman68k [-r|--read-only] [-i|--case-insensitive] [-p|--partition <N>] <image.hda|.xdf> <mountpoint>
 
 Options:
   -r, --read-only         Mount read-only
@@ -103,7 +103,7 @@ fn main() -> ExitCode {
     }
 
     if positional.len() != 2 {
-        eprintln!("error: expected <image.hda> <mountpoint>");
+        eprintln!("error: expected <image.hda|.xdf> <mountpoint>");
         print_usage();
         return ExitCode::FAILURE;
     }
@@ -250,6 +250,65 @@ mod tests {
             let e2 = vol.find_entry(0, "makefile").unwrap().unwrap();
             assert_eq!(vol.read_file(e1.start_cluster, e1.size, 0, 16).unwrap(), b"UPPER");
             assert_eq!(vol.read_file(e2.start_cluster, e2.size, 0, 16).unwrap(), b"lower");
+        }
+
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn roundtrip_on_human302_xdf_copy() {
+        let src = Path::new("/home/toyoshim/Work/msx68k/disks/HUMAN302.XDF");
+        if !src.exists() {
+            return;
+        }
+        let tmp = std::env::temp_dir().join("fuseman68k_test_human302.xdf");
+        std::fs::copy(src, &tmp).expect("copy xdf test image");
+
+        // Record IPL (sector 0) before any writes
+        let orig_ipl = std::fs::read(&tmp).unwrap()[..1024].to_vec();
+
+        {
+            let mut vol = X68Volume::open(&tmp, 0, false).expect("open xdf rw");
+            assert_eq!(vol.bpb.oem, "X68IPL30");
+            assert_eq!(vol.bpb.bytes_per_sector, 1024);
+            assert_eq!(vol.bpb.sectors_per_cluster, 1);
+            assert_eq!(vol.bpb.num_fats, 2);
+            assert_eq!(vol.bpb.reserved_sectors, 1);
+            assert_eq!(vol.bpb.root_entries, 192);
+            assert_eq!(vol.bpb.total_sectors, 1232);
+            assert_eq!(vol.bpb.media, 0xFE);
+            assert_eq!(vol.bpb.sectors_per_fat, 2);
+            assert_eq!(vol.bpb.fat_kind, FatKind::Fat12);
+
+            let entries = vol.read_dir(0).expect("read xdf root");
+            assert!(entries.iter().any(|e| e.name.eq_ignore_ascii_case("HUMAN.SYS")));
+
+            // Create and write a multi-cluster file (spans both even and odd FAT12 entries)
+            let mut e = vol.create_file(0, "FAT12TST.BIN", ATTR_ARCHIVE).expect("create");
+            let payload: Vec<u8> = (0..5500usize).map(|i| (i * 29 + 7) as u8).collect();
+            let n = vol.write_file(0, &mut e, 0, &payload).expect("write");
+            assert_eq!(n, payload.len());
+            vol.flush_fat().expect("flush");
+        }
+
+        let after = std::fs::read(&tmp).unwrap();
+        assert_eq!(&after[..1024], &orig_ipl[..], "IPL must remain untouched");
+        // FAT1 (0x0400..0x0C00) and FAT2 (0x0C00..0x1400) must stay identical
+        assert_eq!(&after[0x0400..0x0C00], &after[0x0C00..0x1400], "FAT1 and FAT2 must stay synchronized");
+
+        {
+            let mut vol = X68Volume::open(&tmp, 0, true).expect("open xdf ro");
+            let e = vol.find_entry(0, "FAT12TST.BIN").unwrap().expect("FAT12TST.BIN");
+            assert_eq!(e.size, 5500);
+            let read_back = vol.read_file(e.start_cluster, e.size, 0, e.size as usize).unwrap();
+            let expected: Vec<u8> = (0..5500usize).map(|i| (i * 29 + 7) as u8).collect();
+            assert_eq!(read_back, expected);
+        }
+
+        {
+            let mut vol = X68Volume::open(&tmp, 0, false).expect("open xdf rw cleanup");
+            vol.unlink(0, "FAT12TST.BIN").expect("unlink");
+            vol.flush_fat().expect("flush");
         }
 
         let _ = std::fs::remove_file(&tmp);
